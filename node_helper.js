@@ -535,7 +535,16 @@ module.exports = NodeHelper.create({
                                 });
                                 if (!(response.headers.get("content-type") || "").includes("json")) throw new Error(`Non-JSON response (HTTP ${response.status})`);
                                 const result = await response.json();
-                                if (!response.ok || result?.code !== "00000") throw new Error(`SEMS+ API error (HTTP ${response.status})`);
+                                if (!response.ok || result?.code !== "00000") {
+                                        const apiCode = result?.code;
+                                        const safeCode = typeof apiCode === "string" || typeof apiCode === "number"
+                                                ? String(apiCode).slice(0, 20)
+                                                : typeof apiCode;
+
+                                        throw new Error(
+                                                `SEMS+ API error (HTTP ${response.status}, code=${safeCode})`
+                                        );
+                                }
                                 return result.data;
                         };
                         const status = await request(`/sems-plant/api/stations/device/all-status?stationId=${encodeURIComponent(stationId)}`);
@@ -571,11 +580,53 @@ module.exports = NodeHelper.create({
                                         console.warn(`[SEMS-PLUS][ENERGY-V10] Telemetry unavailable for inverter ${index}`);
                                 }
                                 try {
-                                        const groups = await request(`/sems-plant/api/equipments/${encodeURIComponent(sn)}/telecounting?deviceType=INVERTER&pwId=${encodeURIComponent(stationId)}`);
-                                        const factors = (Array.isArray(groups) ? groups : []).flatMap(g => Array.isArray(g.factors) ? g.factors : []);
+                                        const basePath =
+                                                `/sems-plant/api/equipments/${encodeURIComponent(sn)}/telecounting` +
+                                                `?deviceType=INVERTER` +
+                                                `&pwId=${encodeURIComponent(stationId)}`;
+
+                                        // SEMS+ requires separate requests for each energy period.
+                                        // Combining all telemetry groups in a single request
+                                        // results in API error A0400.
+                                        const groupRequests = [
+                                                ["telecounting_real", "telecounting_today"],
+                                                ["telecounting_week"],
+                                                ["telecounting_month"],
+                                                ["telecounting_year"],
+                                                ["telecounting_lifetime"]
+                                        ];
+
+                                        const groups = [];
+
+                                        for (const requestedGroups of groupRequests) {
+                                                try {
+                                                        const query = requestedGroups
+                                                                .map(group => `&groups=${encodeURIComponent(group)}`)
+                                                                .join("");
+
+                                                        const result = await request(basePath + query);
+
+                                                        if (Array.isArray(result)) {
+                                                                groups.push(...result);
+                                                        }
+                                                } catch (error) {
+                                                        console.warn(
+                                                                `[SEMS-PLUS][ENERGY-REQUEST] Inverter ${index}: ` +
+                                                                `${requestedGroups.join(", ")} FAILED: ` +
+                                                                `${error?.message || String(error)}`
+                                                        );
+                                                }
+                                        }
+
+                                        const factors = groups.flatMap(
+                                                g => Array.isArray(g.factors) ? g.factors : []
+                                        );
                                         for (const code of energyCodes) entry.energy[code] = readKwh(factors.find(f => f?.code === code));
-                                } catch (_) {
-                                        console.warn(`[SEMS-PLUS][ENERGY-V10] Energy counters unavailable for inverter ${index}`);
+                                } catch (error) {
+                                        console.warn(
+                                                `[SEMS-PLUS][ENERGY-V10] Energy counters unavailable for inverter ${index}:`,
+                                                error?.message || String(error)
+                                        );
                                         for (const code of energyCodes) entry.energy[code] = null;
                                 }
                                 power.push(entry);
